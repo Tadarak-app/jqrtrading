@@ -1,0 +1,13 @@
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.firebase/
+.vercel/
+*.log
+.DS_Store
+public/products/contact-sheet.*

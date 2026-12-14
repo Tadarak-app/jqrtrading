@@ -1,0 +1,59 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function email() { return signedIn() && request.auth.token.email is string ? request.auth.token.email.lower() : ''; }
+    function isSuperAdmin() {
+      return signedIn() && email() in ['czarzohaib@gmail.com', 'info@jqrtrading.co.za'];
+    }
+    function isAllowlistedAdmin() {
+      return signedIn() && email() != '' &&
+        exists(/databases/$(database)/documents/adminAllowlist/$(email())) &&
+        get(/databases/$(database)/documents/adminAllowlist/$(email())).data.active == true;
+    }
+    function isStaff() { return isSuperAdmin() || isAllowlistedAdmin(); }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow create, update, delete: if isStaff();
+    }
+    match /users/{uid} {
+      allow read: if owns(uid) || isSuperAdmin();
+      // The server assigns roles. A client may create only its own default customer/guest profile.
+      allow create: if owns(uid) && request.resource.data.role in ['customer', 'guest'];
+      allow update: if owns(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoURL', 'preferredPhone', 'updatedAt', 'displayPreferences']);
+      allow update: if isSuperAdmin() && request.resource.data.email == resource.data.email &&
+        (resource.data.role == 'super_admin' ? request.resource.data.role == 'super_admin' : request.resource.data.role in ['admin', 'customer', 'guest']);
+      allow delete: if isSuperAdmin() && resource.data.role != 'super_admin';
+    }
+    match /adminAllowlist/{emailId} {
+      allow read: if isSuperAdmin() || (signedIn() && email() == emailId);
+      allow create, update, delete: if isSuperAdmin() && emailId.lower() != 'czarzohaib@gmail.com' && emailId.lower() != 'info@jqrtrading.co.za';
+    }
+    match /signInLogs/{logId} {
+      allow read: if isSuperAdmin();
+      allow write: if false; // server Admin SDK writes authoritative audit events
+    }
+    match /reservations/{reservationId} {
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid &&
+        request.resource.data.keys().hasOnly(['uid', 'items', 'contactName', 'contactPhone', 'preferredVisitAt', 'notes', 'createdAt', 'status']) &&
+        request.resource.data.contactName is string && request.resource.data.contactName.size() > 0 &&
+        request.resource.data.contactPhone is string && request.resource.data.contactPhone.size() > 0 &&
+        request.resource.data.status == 'visit_requested';
+      allow read: if isStaff() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update: if isStaff() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
+      allow delete: if isSuperAdmin();
+    }
+    match /siteSettings/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isSuperAdmin();
+    }
+    match /adminSettings/{docId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+    match /emailOtps/{docId} { allow read, write: if false; }
+    match /emailCodeRateLimits/{docId} { allow read, write: if false; }
+  }
+}

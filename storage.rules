@@ -1,0 +1,33 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() { return request.auth != null; }
+    function email() { return signedIn() && request.auth.token.email is string ? request.auth.token.email.lower() : ''; }
+    function superAdmin() { return signedIn() && email() in ['czarzohaib@gmail.com', 'info@jqrtrading.co.za']; }
+    function allowlistedAdmin() {
+      return signedIn() && email() != '' && firestore.exists(/databases/(default)/documents/adminAllowlist/$(email())) &&
+        firestore.get(/databases/(default)/documents/adminAllowlist/$(email())).data.active == true;
+    }
+    function staff() { return superAdmin() || allowlistedAdmin(); }
+    match /avatars/{uid}/{fileName} {
+      allow read: if signedIn() && (request.auth.uid == uid || staff());
+      allow write: if signedIn() && request.auth.uid == uid && request.resource.size < 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+    match /products/{productPath=**} {
+      allow read: if true;
+      allow write: if staff() && request.resource.size < 10 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+    match /owner/{fileName} {
+      allow read: if true;
+      allow write: if superAdmin() && request.resource.size < 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+    match /branding/{brandPath=**} {
+      allow read: if true;
+      allow write: if superAdmin() && request.resource.size < 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+  }
+}
