@@ -2,9 +2,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
-    function email() { return signedIn() && request.auth.token.email is string ? request.auth.token.email.lower() : ''; }
+    function email() { return signedIn() && request.auth.token.email is string && request.auth.token.email_verified == true ? request.auth.token.email.lower() : ''; }
     function isSuperAdmin() {
-      return signedIn() && email() in ['czarzohaib@gmail.com', 'info@jqrtrading.co.za'];
+      return email() in ['czarzohaib@gmail.com', 'info@jqrtrading.co.za'];
     }
     function isAllowlistedAdmin() {
       return signedIn() && email() != '' &&
@@ -32,7 +32,7 @@ service cloud.firestore {
       allow create, update, delete: if isSuperAdmin() && emailId.lower() != 'czarzohaib@gmail.com' && emailId.lower() != 'info@jqrtrading.co.za';
     }
     match /signInLogs/{logId} {
-      allow read: if isSuperAdmin();
+      allow read: if isStaff();
       allow write: if false; // server Admin SDK writes authoritative audit events
     }
     match /reservations/{reservationId} {

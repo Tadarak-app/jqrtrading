@@ -45,6 +45,38 @@ const mainCategoryFilters = ["All Products", ...MAIN_CATEGORIES] as const;
 const mapLink = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${initialBranch.name}, ${initialBranch.address}`)}`;
 const formatZar = (cents: number) => new Intl.NumberFormat("en-ZA", { style: "currency", currency: "ZAR", maximumFractionDigits: 0 }).format(cents / 100).replace(/\u00a0/g, " ");
 const normalize = (text: string) => text.trim().toLowerCase();
+const INTRO_SEEN_KEY = "jqr-intro-seen-v1";
+const GUEST_SELECTED_KEY = "jqr-guest-selected-v1";
+const isUserRole = (value: unknown): value is UserRole => value === "super_admin" || value === "admin" || value === "customer" || value === "guest";
+const readStoredEntryScreen = (): Screen => {
+  try {
+    if (localStorage.getItem(INTRO_SEEN_KEY) !== "1") return "intro";
+    return localStorage.getItem(GUEST_SELECTED_KEY) === "1" ? "store" : "auth";
+  } catch { return "intro"; }
+};
+const persistGuestSelection = (selected: boolean) => {
+  try {
+    if (selected) localStorage.setItem(GUEST_SELECTED_KEY, "1");
+    else localStorage.removeItem(GUEST_SELECTED_KEY);
+  } catch { /* Guest browsing can continue for this page view. */ }
+};
+const describeAuthError = (error: unknown, fallback: string) => {
+  const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+  if (code === "auth/popup-closed-by-user") return "Google sign-in was cancelled. Try again or continue as a guest.";
+  if (code === "auth/popup-blocked") return "Your browser blocked the Google sign-in window. Allow pop-ups and try again.";
+  if (code === "auth/unauthorized-domain") return "This website is not authorized for Firebase sign-in. Add its domain in Firebase Authentication settings.";
+  if (code === "auth/network-request-failed") return "Firebase could not be reached. Check your connection and try again.";
+  if (code === "auth/operation-not-allowed") return "This sign-in method is not enabled in Firebase Authentication.";
+  if (error instanceof TypeError || (error instanceof Error && /failed to fetch|network request failed/i.test(error.message))) return "JQR could not reach the sign-in service. Check your connection and try again.";
+  return error instanceof Error ? error.message : fallback;
+};
+const describeFirestoreError = (error: unknown, context: string) => {
+  const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+  const message = error instanceof Error ? error.message : "";
+  if (code === "permission-denied" || /missing or insufficient permissions/i.test(message)) return `${context} could not be loaded because Firestore denied access. Confirm the deployed Firestore rules and try again.`;
+  if (code === "unavailable" || /network|unavailable/i.test(message)) return `${context} could not be loaded because Firebase is temporarily unavailable. Check your connection and try again.`;
+  return `${context} could not be loaded. ${message || "Please refresh or sign in again."}`;
+};
 const formatLogDate = (value: unknown) => {
   try {
     const date = value && typeof value === "object" && "toDate" in value && typeof value.toDate === "function"
@@ -116,8 +148,9 @@ export default function HomePage() {
   const [signInLogs, setSignInLogs] = useState<SignInLog[]>([]);
   const [allowlist, setAllowlist] = useState<Array<{ id: string; email: string }>>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
-  const [adminTab, setAdminTab] = useState<"catalogue" | "visits" | "access" | "settings">("catalogue");
+  const [adminTab, setAdminTab] = useState<"catalogue" | "visits" | "logs" | "access" | "settings">("catalogue");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const authFlowRef = useRef(false);
   const sourceViews = useMemo(() => groupListings(catalogueListings), [catalogueListings]);
 
   const tell = useCallback((text: string) => {
@@ -130,32 +163,49 @@ export default function HomePage() {
     try {
       const savedCart = localStorage.getItem("jqr-cart-v1");
       if (savedCart) setCart(JSON.parse(savedCart));
-      if (sessionStorage.getItem("jqr-intro-seen-v1")) setIntroStep(-1);
+      if (localStorage.getItem(INTRO_SEEN_KEY) === "1") setIntroStep(-1);
     } catch { /* Storage can be unavailable in private browsing. */ }
   }, []);
   useEffect(() => { try { localStorage.setItem("jqr-cart-v1", JSON.stringify(cart)); } catch { /* guest cart remains in memory */ } }, [cart]);
 
   useEffect(() => {
     if (!auth) {
-      setScreen(() => { try { return sessionStorage.getItem("jqr-intro-seen-v1") ? "auth" : "intro"; } catch { return "intro"; } });
+      const entryScreen = readStoredEntryScreen();
+      if (entryScreen === "store") { setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); }
+      setScreen(entryScreen);
       return;
     }
     const unsubscribe = onAuthStateChanged(auth, async current => {
       setUser(current);
       if (!current) {
         setProfile(null); setRole("guest");
-        setScreen(previous => previous === "boot" ? (sessionStorage.getItem("jqr-intro-seen-v1") ? "auth" : "intro") : previous);
+        if (authFlowRef.current) return;
+        const entryScreen = readStoredEntryScreen();
+        if (entryScreen === "store") { setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); }
+        setScreen(previous => previous === "boot" ? entryScreen : previous);
         return;
       }
       if (current.isAnonymous) {
-        setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); setScreen("store"); return;
+        persistGuestSelection(true);
+        setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); setAuthNotice(""); setScreen("store"); return;
       }
+      persistGuestSelection(false);
+      if (authFlowRef.current) return;
       try {
-        const snap = db ? await getDoc(doc(db, "users", current.uid)) : null;
-        const data = snap?.exists() ? snap.data() as UserProfile : {};
+        if (!db) throw new Error("Firebase Firestore is not configured.");
+        const snap = await getDoc(doc(db, "users", current.uid));
+        if (!snap.exists()) throw new Error("Your JQR profile could not be found. Sign in again to sync your account.");
+        const data = snap.data() as UserProfile;
+        if (!isUserRole(data.role) || data.role === "guest") throw new Error("Your JQR profile does not contain a valid account role. Sign in again to refresh your access.");
         setProfile({ ...data, email: current.email || data.email });
-        if (data.role) setRole(data.role);
-      } catch { /* The sign-in sync route will explain configuration errors. */ }
+        setRole(data.role);
+        setAuthNotice(""); setAuthNoticeKind("ok");
+      } catch (error) {
+        setProfile({ email: current.email || "", displayName: current.displayName || "", role: "customer" });
+        setRole("customer");
+        setAuthNotice(describeFirestoreError(error, "Your signed-in profile and role"));
+        setAuthNoticeKind("error");
+      }
       setScreen("store");
     });
     return unsubscribe;
@@ -181,30 +231,24 @@ export default function HomePage() {
   }, []);
 
   const completeIntro = () => {
-    try { sessionStorage.setItem("jqr-intro-seen-v1", "1"); } catch { /* no-op */ }
+    try { localStorage.setItem(INTRO_SEEN_KEY, "1"); } catch { /* no-op */ }
     setScreen("auth");
   };
 
   const syncSignIn = async (current: FirebaseUser, method: "email_code" | "google") => {
     setUser(current);
-    let nextRole: UserRole = "customer";
-    let extraNotice = "";
-    try {
-      const token = await current.getIdToken(true);
-      const response = await fetch("/api/auth/sync", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Sign-in record could not be saved.");
-      nextRole = data.role as UserRole;
-      extraNotice = data.notificationWarning || (data.notificationSent ? "Sign-in alert sent to czarzohaib@gmail.com." : "");
-      if (data.notificationSent) setAuthNoticeKind("ok");
-      if (data.authMethod && data.authMethod !== method) console.info("Auth method resolved server-side", data.authMethod);
-    } catch (error) {
-      extraNotice = error instanceof Error ? error.message : "Profile sync is not ready.";
-      setAuthNoticeKind("error");
-    }
+    const token = await current.getIdToken(true);
+    const response = await fetch("/api/auth/sync", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof data.error === "string" ? data.error : "JQR could not save your profile and resolve your account role.");
+    if (!isUserRole(data.role) || data.role === "guest") throw new Error("JQR could not confirm your account role. Please try signing in again.");
+    persistGuestSelection(false);
+    const nextRole = data.role;
+    if (data.authMethod && data.authMethod !== method) console.info("Auth method resolved server-side", data.authMethod);
     setRole(nextRole);
     setProfile({ email: current.email || "", displayName: current.displayName || "", role: nextRole, authMethod: method });
-    setAuthNotice(extraNotice);
+    setAuthNotice(data.notificationWarning || (data.notificationSent ? "Sign-in alert sent to czarzohaib@gmail.com." : ""));
+    setAuthNoticeKind("ok");
     setScreen("store");
     try { await current.getIdToken(true); } catch { /* continue browsing */ }
   };
@@ -218,39 +262,57 @@ export default function HomePage() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not send code.");
       setAuthStage("code"); setAuthNotice(`A six-digit code was sent to ${authEmail.trim()}. It expires in 10 minutes.`); setAuthNoticeKind("ok");
-    } catch (error) { setAuthNotice(error instanceof Error ? error.message : "Could not send a code."); setAuthNoticeKind("error"); }
+    } catch (error) { setAuthNotice(describeAuthError(error, "Could not send a code.")); setAuthNoticeKind("error"); }
     finally { setBusy(false); }
   };
 
   const verifyCode = async () => {
     if (!auth || !authCode.trim()) return;
     setBusy(true); setAuthNotice("");
+    let signedInUser: FirebaseUser | null = null;
     try {
       const response = await fetch("/api/auth/verify-code", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: authEmail, code: authCode }) });
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || "Code verification failed.");
+      authFlowRef.current = true;
       const credential = await signInWithCustomToken(auth, data.token);
+      signedInUser = credential.user;
       await syncSignIn(credential.user, "email_code");
-    } catch (error) { setAuthNotice(error instanceof Error ? error.message : "Could not verify that code."); setAuthNoticeKind("error"); }
-    finally { setBusy(false); }
+    } catch (error) {
+      authFlowRef.current = false;
+      if (signedInUser) await signOut(auth).catch(() => undefined);
+      setUser(null); setProfile(null); setRole("guest"); setScreen("auth");
+      setAuthNotice(describeAuthError(error, "Could not verify that code.")); setAuthNoticeKind("error");
+    } finally { authFlowRef.current = false; setBusy(false); }
   };
 
   const googleSignIn = async () => {
     if (!auth || !firebaseConfigured) { setAuthNotice("Google sign-in needs Firebase configuration. Continue as a guest while that is set up."); setAuthNoticeKind("error"); return; }
     setBusy(true); setAuthNotice("");
-    try { const credential = await signInWithPopup(auth, googleProvider); await syncSignIn(credential.user, "google"); }
-    catch (error: unknown) { setAuthNotice(error instanceof Error ? error.message : "Google sign-in could not be completed."); setAuthNoticeKind("error"); }
-    finally { setBusy(false); }
+    let signedInUser: FirebaseUser | null = null;
+    authFlowRef.current = true;
+    try { const credential = await signInWithPopup(auth, googleProvider); signedInUser = credential.user; await syncSignIn(credential.user, "google"); }
+    catch (error: unknown) {
+      authFlowRef.current = false;
+      if (signedInUser) await signOut(auth).catch(() => undefined);
+      setUser(null); setProfile(null); setRole("guest"); setScreen("auth");
+      setAuthNotice(describeAuthError(error, "Google sign-in could not be completed.")); setAuthNoticeKind("error");
+    } finally { authFlowRef.current = false; setBusy(false); }
   };
 
   const continueGuest = async () => {
     setAuthNotice("");
+    persistGuestSelection(true);
+    setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); setScreen("store");
     if (auth && firebaseConfigured) {
       setBusy(true);
-      try { await signInAnonymously(auth); setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); setScreen("store"); }
-      catch { setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); setScreen("store"); }
+      try { await signInAnonymously(auth); }
+      catch {
+        setAuthNotice("Guest browsing is saved on this device, but Firebase could not start a guest session. Visit requests may not sync.");
+        setAuthNoticeKind("error");
+      }
       finally { setBusy(false); }
-    } else { setRole("guest"); setProfile({ displayName: "Guest", role: "guest" }); setScreen("store"); }
+    }
   };
 
   const productForKey = (key: string) => sourceViews.find(product => product.key === key);
@@ -282,18 +344,18 @@ export default function HomePage() {
   const fetchAdminData = useCallback(async () => {
     if (!db || !user || !(role === "admin" || role === "super_admin")) return;
     try {
-      const visits = await getDocs(query(collection(db, "reservations")));
+      const [visits, logs] = await Promise.all([
+        getDocs(query(collection(db, "reservations"))),
+        getDocs(query(collection(db, "signInLogs"), orderBy("createdAt", "desc"), limit(100))),
+      ]);
       setReservations(visits.docs.map(snap => ({ ...snap.data(), id: snap.id } as Reservation)).sort((a,b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))));
+      setSignInLogs(logs.docs.map(snap => ({ ...snap.data(), id: snap.id } as SignInLog)));
       if (role === "super_admin") {
-        const [usersSnap, listSnap, logsSnap] = await Promise.all([
-          getDocs(collection(db, "users")), getDocs(collection(db, "adminAllowlist")),
-          getDocs(query(collection(db, "signInLogs"), orderBy("createdAt", "desc"), limit(100))),
-        ]);
+        const [usersSnap, listSnap] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "adminAllowlist"))]);
         setAdminUsers(usersSnap.docs.map(snap => snap.data() as UserProfile));
         setAllowlist(listSnap.docs.filter(snap => snap.data().active).map(snap => ({ id: snap.id, email: snap.data().email || snap.id })));
-        setSignInLogs(logsSnap.docs.map(snap => ({ ...snap.data(), id: snap.id } as SignInLog)));
       }
-    } catch (error) { tell(error instanceof Error ? error.message : "Could not load management data."); }
+    } catch (error) { tell(describeFirestoreError(error, "Admin data")); }
   }, [user, role, tell]);
   useEffect(() => { if (tab === "admin") void fetchAdminData(); }, [tab, fetchAdminData]);
 
@@ -437,8 +499,12 @@ export default function HomePage() {
     else tell("On iPhone/iPad, open Share in Safari and choose Add to Home Screen.");
   };
   const leaveAccount = async () => {
-    if (auth && user) await signOut(auth).catch(() => undefined);
-    setUser(null); setRole("guest"); setProfile(null); setScreen("auth"); setAuthStage("email"); setAuthNotice("");
+    try {
+      if (auth && user) await signOut(auth);
+      setUser(null); setRole("guest"); setProfile(null); setScreen("auth"); setAuthStage("email"); setAuthNotice("");
+    } catch (error) {
+      setAuthNotice(describeAuthError(error, "Could not sign out. Please try again.")); setAuthNoticeKind("error");
+    }
   };
 
   if (screen === "boot") return <div className="intro-wrap"><div className="auth-card"><div className="skeleton" /></div></div>;
@@ -467,7 +533,7 @@ export default function HomePage() {
       <button className="button primary full" onClick={verifyCode} disabled={busy||authCode.length!==6}><ShieldCheck size={16}/>{busy?"Verifying…":"Verify and sign in"}</button>
       <div className="auth-links"><button className="text-button" onClick={()=>{setAuthStage("email");setAuthCode("");}}>Use another email</button><button className="text-button" onClick={sendCode} disabled={busy}>Resend code</button></div>
     </>}
-    {authNotice&&<div className={authNoticeKind==="error"?"notice":"notice teal-note"} role="status">{authNotice}</div>}
+    {authNotice&&<div className={authNoticeKind==="error"?"notice":"notice teal-note"} role={authNoticeKind==="error"?"alert":"status"}>{authNotice}</div>}
     <p className="privacy-copy">{signInPrivacyNotice}</p>
     <div className="auth-bottom"><span>Single branch: Boksburg</span><a href={mapLink} target="_blank" rel="noreferrer">View location <ExternalLink size={12}/></a></div>
   </motion.section></main>;
@@ -480,6 +546,7 @@ export default function HomePage() {
       <div className="header-actions"><button className="icon-btn" aria-label="Install app" title="Install app" onClick={installApp}><Plus size={17}/></button><button className="header-pill" onClick={()=>setProfileOpen(true)}>{profile?.photoURL?<img className="avatar-small" src={profile.photoURL} alt=""/>:<UserRound size={15}/>}<span className="action-label">{profile?.displayName||profile?.email?.split("@")[0]||"Guest"}</span><ChevronDown size={13}/></button><button className="icon-btn desktop-cart" aria-label={`Cart, ${cart.length} types`} onClick={()=>setTab("cart")}><ShoppingCart size={17}/>{cart.length>0&&<span className="cart-badge">{cart.length}</span>}</button></div>
     </div></header>
     <main className="main-wrap">
+      {authNotice&&authNoticeKind==="error"&&<div className="notice" role="alert">{authNotice}</div>}
       {tab==="products"&&<>
         <section className="hero"><img className="hero-background" src="/brand/jqr-showroom.png" alt="" aria-hidden="true"/><div className="hero-copy"><div className="eyebrow">JQR Trading · Boksburg</div><h1>Find your next <em>favourite</em> gadget.</h1><p>Browse the JQR Trading catalogue, compare the listed prices and plan an in-store visit. Product details and availability will be confirmed by the store.</p><div className="hero-actions"><button className="button primary" onClick={()=>document.getElementById("catalogue")?.scrollIntoView({behavior:"smooth"})}>Explore catalogue <ArrowRight size={16}/></button><button className="button ghost-light" onClick={()=>setTab("branch")}><MapPin size={15}/> Visit the shop</button></div><div className="trust-row"><span className="trust-chip"><Check size={13}/> Prices displayed in ZAR</span><span className="trust-chip"><Check size={13}/> Guest browsing available</span><span className="trust-chip"><Check size={13}/> In-store visit only</span></div></div></section>
         <div className="promo-strip"><div className="promo-left"><div className="promo-icon"><Store size={18}/></div><p><strong>Visit JQR Trading in person.</strong> {branch.address}</p></div><button className="text-button" onClick={()=>setTab("branch")}>Shop details <ArrowRight size={13}/></button></div>
@@ -498,9 +565,10 @@ export default function HomePage() {
 
       {tab==="owner"&&<section className="page-panel"><div className="section-kicker">About JQR Trading</div><h1>About the owner</h1><p>Owner profile details will appear here once confirmed by the store.</p><div className="owner-profile"><div className="owner-photo">{owner.photoUrl?<img src={owner.photoUrl} alt={owner.name}/>:<div className="photo-placeholder"><UserRound size={34}/><span>Owner photo<br/>not uploaded yet</span></div>}</div><div><div className="owner-name">{owner.name}</div><p className="owner-bio">{owner.bio || missingDetail}</p><div className="info-row"><Mail size={15}/><a href={`mailto:${branch.email}`}>{branch.email}</a></div><div className="info-row"><Phone size={15}/><a href={`tel:${branch.phone.replace(/[^+\d]/g,"")}`}>{branch.phone}</a></div>{role==="super_admin"&&<button className="button outline" onClick={()=>document.getElementById("owner-upload")?.click()}><ImagePlus size={15}/> Upload owner photo</button>}{role==="super_admin"&&<input id="owner-upload" className="sr-only" type="file" accept="image/*" onChange={e=>uploadOwnerPhoto(e.target.files?.[0])}/>}</div></div></section>}
 
-      {tab==="admin"&&(role==="admin"||role==="super_admin")&&<section className="page-panel"><div className="section-kicker">Store management</div><h1>Admin</h1><p>Manage product catalogue and shop visit entries. Brand colours, layout and code are fixed and cannot be edited here.</p><div className="admin-tabs">{[["catalogue","Catalogue"],["visits","Shop visits"],...(role==="super_admin"?[["access","Admin allowlist"],["settings","Branch & owner"]]:[])].map(([id,label])=><button key={id} className={`category-pill ${adminTab===id?"active":""}`} onClick={()=>setAdminTab(id as typeof adminTab)}>{label}</button>)}</div>
+      {tab==="admin"&&(role==="admin"||role==="super_admin")&&<section className="page-panel"><div className="section-kicker">Store management</div><h1>Admin</h1><p>Manage product catalogue and shop visit entries. Brand colours, layout and code are fixed and cannot be edited here.</p><div className="admin-tabs">{[["catalogue","Catalogue"],["visits","Shop visits"],...(role==="admin"?[["logs","Recent sign-ins"]]:[]),...(role==="super_admin"?[["access","Admin allowlist"],["settings","Branch & owner"]]:[])].map(([id,label])=><button key={id} className={`category-pill ${adminTab===id?"active":""}`} onClick={()=>setAdminTab(id as typeof adminTab)}>{label}</button>)}</div>
         {adminTab==="catalogue"&&<><div className="panel-toolbar"><button className="button primary" onClick={()=>setNewProductOpen(true)} disabled={!db}><Plus size={15}/> Add product</button><button className="button outline" onClick={seedCatalogue} disabled={!db||busy}><Package size={15}/>{busy?"Saving…":"Seed/update source catalogue"}</button><span className="tiny-help">73 source listings · stable IDs · repeated seed runs do not duplicate</span></div><div className="admin-list">{sourceViews.map(product=><div className="admin-row" key={product.key}><img src={product.image} alt=""/><div><strong>{product.name}</strong><small>{product.categories.join(" · ")} · {product.priceConflict?"Price needs confirmation":product.priceLabels[0]}</small></div><div className="admin-status"><span className={`stock-dot ${product.stock.toLowerCase().replace(" ","-")}`}>{product.stock}</span></div><div className="admin-actions"><button className="icon-btn" aria-label={`Edit ${product.name}`} onClick={()=>setProductForm(product)}><Pencil size={15}/></button><button className="icon-btn delete-icon" aria-label={`Remove ${product.name}`} onClick={()=>deleteProduct(product)}><X size={15}/></button><label className="icon-btn upload-icon" title="Upload product photo"><ImagePlus size={15}/><input type="file" accept="image/*" onChange={e=>uploadProductImage(product,e.target.files?.[0])}/></label></div></div>)}</div></>}
         {adminTab==="visits"&&<div className="visit-admin">{reservations.length===0?<div className="notice">No saved shop visit entries are available to this account yet.</div>:reservations.map(visit=><div className="visit-row" key={visit.id}><div><strong>{visit.contactName}</strong><small>{visit.contactPhone} · {visit.preferredVisitAt}</small><small>{visit.items?.map(item=>`${item.quantity} × ${item.name}`).join(" · ")}</small></div><select value={visit.status} onChange={e=>updateVisitStatus(visit,e.target.value)} aria-label="Update shop visit status"><option value="visit_requested">Visit requested</option><option value="confirmed">Confirmed by shop</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></div>)}</div>}
+        {adminTab==="logs"&&role==="admin"&&<><h3 className="subheading">Recent sign-ins</h3>{signInLogs.length===0?<p className="small-muted">No saved sign-in events are available yet.</p>:<div className="sign-in-list">{signInLogs.map(log=><div className="user-row sign-in-row" key={log.id}><span>{log.displayName||"Name not specified"}<small>{log.email||"Email not specified"} · {log.authMethod||"method not specified"} · {log.eventType||"event not specified"}</small></span><time>{formatLogDate(log.createdAt)}</time></div>)}</div>}</>}
         {adminTab==="access"&&role==="super_admin"&&<><div className="notice teal-note">Only the two designated email addresses can be Super Admin. Admin access is granted only to email addresses in this allowlist. No admin emails are pre-added.</div><form className="allowlist-form" onSubmit={saveAllowlist}><div className="field"><label htmlFor="admin-email">Add admin email</label><input id="admin-email" name="email" type="email" required placeholder="admin@example.com"/></div><button className="button primary" type="submit"><Plus size={15}/> Add to allowlist</button></form><h3 className="subheading">Current allowlist</h3>{allowlist.length===0?<p className="small-muted">No admin emails have been added.</p>:allowlist.map(item=><div className="user-row" key={item.id}><span>{item.email}</span><button className="button outline compact" onClick={()=>removeAllowlist(item.id)}>Remove</button></div>)}<h3 className="subheading">Registered users</h3>{adminUsers.length===0?<p className="small-muted">No signed-in user profiles are available yet.</p>:adminUsers.map((item,index)=><div className="user-row" key={`${item.email}-${index}`}><span>{item.displayName||"Name not specified"}<small>{item.email||"Email not specified"} · {item.authMethod||"method not specified"}</small></span><span className="role-badge">{item.role||"customer"}</span></div>)}<h3 className="subheading">Recent sign-ins</h3>{signInLogs.length===0?<p className="small-muted">No saved sign-in events are available yet.</p>:<div className="sign-in-list">{signInLogs.map(log=><div className="user-row sign-in-row" key={log.id}><span>{log.displayName||"Name not specified"}<small>{log.email||"Email not specified"} · {log.authMethod||"method not specified"} · {log.eventType||"event not specified"}</small></span><time>{formatLogDate(log.createdAt)}</time></div>)}</div>}</>}
         {adminTab==="settings"&&role==="super_admin"&&<div className="admin-settings"><h3 className="subheading">Branch details</h3><form onSubmit={saveBranch}><div className="field"><label>Branch name</label><input name="name" defaultValue={branch.name}/></div><div className="field"><label>Address</label><input name="address" defaultValue={branch.address}/></div><div className="form-grid"><div className="field"><label>Phone</label><input name="phone" defaultValue={branch.phone}/></div><div className="field"><label>Email</label><input name="email" type="email" defaultValue={branch.email}/></div></div><button className="button primary">Save branch details</button></form><h3 className="subheading">Owner profile</h3><form onSubmit={saveOwner}><div className="field"><label>Owner name</label><input name="name" defaultValue={owner.name}/></div><div className="field"><label>Bio</label><textarea name="bio" defaultValue={owner.bio}/></div><button className="button outline">Save owner profile</button></form><h3 className="subheading">Brand logo</h3><p className="small-muted">A standalone logo file was not supplied. Upload the approved artwork here; it will not alter the locked layout or brand palette.</p><label className="button outline upload-button"><ImagePlus size={15}/> Upload logo<input type="file" accept="image/*" onChange={e=>saveLogo(e.target.files?.[0])}/></label></div>}
       </section>}

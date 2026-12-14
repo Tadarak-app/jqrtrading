@@ -8,16 +8,17 @@ export async function POST(request: Request) {
   try {
     const database = adminDb;
     const authAdmin = adminAuth;
-    if (!adminReady || !authAdmin || !database) return Response.json({ error: "Firebase profile logging is not configured yet." }, { status: 503 });
+    if (!adminReady || !authAdmin || !database) return Response.json({ error: "Firebase sign-in profile and role sync is not configured. Configure Firebase Admin to enable sign-in." }, { status: 503 });
     const decoded = await verifiedUser(request);
     const email = normalizeEmail(decoded.email);
     const uid = decoded.uid;
     if (!email) return Response.json({ error: "A verified email address is required to complete sign-in." }, { status: 400 });
+    if (decoded.email_verified !== true) return Response.json({ error: "Verify your email address before JQR can resolve your account role." }, { status: 403 });
     const userRef = database.collection("users").doc(uid);
     const allowRef = database.collection("adminAllowlist").doc(email);
     const result = await database.runTransaction(async tx => {
       const [profile, allow] = await Promise.all([tx.get(userRef), tx.get(allowRef)]);
-      const isSuper = SUPER_ADMINS.includes(email as (typeof SUPER_ADMINS)[number]);
+      const isSuper = SUPER_ADMINS.some(superAdminEmail => normalizeEmail(superAdminEmail) === email);
       const isAdmin = !isSuper && allow.exists && allow.data()?.active === true;
       const role = isSuper ? "super_admin" : isAdmin ? "admin" : "customer";
       const authMethod = decoded.authMethod === "email_code" || decoded.firebase?.sign_in_provider === "custom" ? "email_code" : decoded.firebase?.sign_in_provider === "google.com" ? "google" : "unknown";
@@ -28,7 +29,12 @@ export async function POST(request: Request) {
       tx.set(logRef, { uid, email, displayName, authMethod, eventType: profile.exists ? "returning_login" : "new_user", createdAt: FieldValue.serverTimestamp() });
       return { role, authMethod, eventType: profile.exists ? "returning_login" : "new_user", displayName };
     });
-    await authAdmin.setCustomUserClaims(uid, { role: result.role, authMethod: result.authMethod });
+    try {
+      await authAdmin.setCustomUserClaims(uid, { role: result.role, authMethod: result.authMethod });
+    } catch (error) {
+      console.error("auth sync custom claims error", error);
+      return Response.json({ error: "Your JQR profile was saved, but account permissions could not be refreshed. Sign out and sign in again; contact support if this continues." }, { status: 500 });
+    }
 
     let notificationSent = false;
     let notificationWarning: string | undefined;
@@ -55,6 +61,14 @@ export async function POST(request: Request) {
   } catch (error) {
     console.error("auth sync error", error);
     const isTokenError = error instanceof Error && /token|bearer|authentication/i.test(error.message);
-    return Response.json({ error: isTokenError ? "Sign-in session could not be verified. Please sign in again." : "Could not save the sign-in record." }, { status: isTokenError ? 401 : 500 });
+    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+    const message = isTokenError
+      ? "Sign-in session could not be verified. Please sign in again."
+      : code === "permission-denied" || code === "7"
+        ? "Firebase denied the server request to save your JQR profile and role. Check the Firebase Admin service-account permissions."
+        : code === "unavailable" || code === "14"
+          ? "Firebase is temporarily unavailable. Your JQR profile and role were not confirmed; please try again."
+          : "Your sign-in was verified, but JQR could not save your profile, role, or sign-in record. Please retry; if this continues, contact support.";
+    return Response.json({ error: message }, { status: isTokenError ? 401 : 500 });
   }
 }
