@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { onAuthStateChanged, signInAnonymously, signInWithCustomToken, signInWithPopup, signOut, type User as FirebaseUser } from "firebase/auth";
 import {
-  addDoc, collection, deleteDoc, doc, getDoc, getDocs, limit, onSnapshot, orderBy, query, serverTimestamp,
+  collection, deleteDoc, doc, getDocs, limit, onSnapshot, orderBy, query, serverTimestamp,
   setDoc, updateDoc, writeBatch,
 } from "firebase/firestore";
 import { getDownloadURL, ref as storageRef, uploadBytes } from "firebase/storage";
@@ -149,6 +149,10 @@ export default function HomePage() {
   const [allowlist, setAllowlist] = useState<Array<{ id: string; email: string }>>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [adminTab, setAdminTab] = useState<"catalogue" | "visits" | "logs" | "access" | "settings">("catalogue");
+  const [reservationBusy, setReservationBusy] = useState(false);
+  const [reservationNotice, setReservationNotice] = useState("");
+  const [reservationNoticeKind, setReservationNoticeKind] = useState<"ok" | "error">("ok");
+  const [reservationSent, setReservationSent] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const authFlowRef = useRef(false);
   const sourceViews = useMemo(() => groupListings(catalogueListings), [catalogueListings]);
@@ -191,25 +195,31 @@ export default function HomePage() {
       }
       persistGuestSelection(false);
       if (authFlowRef.current) return;
+      setRole("customer");
+      setProfile({ email: current.email || "", displayName: current.displayName || "", role: "customer" });
       try {
-        if (!db) throw new Error("Firebase Firestore is not configured.");
-        const snap = await getDoc(doc(db, "users", current.uid));
-        if (!snap.exists()) throw new Error("Your JQR profile could not be found. Sign in again to sync your account.");
-        const data = snap.data() as UserProfile;
-        if (!isUserRole(data.role) || data.role === "guest") throw new Error("Your JQR profile does not contain a valid account role. Sign in again to refresh your access.");
-        setProfile({ ...data, email: current.email || data.email });
+        const token = await current.getIdToken();
+        const response = await fetch("/api/auth/resolve-role", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(typeof data.error === "string" ? data.error : "JQR could not confirm your latest account role.");
+        if (!isUserRole(data.role) || data.role === "guest") throw new Error("JQR could not confirm your account role. Sign out and sign in again.");
+        setProfile({ email: data.email || current.email || "", displayName: data.displayName || current.displayName || "", photoURL: data.photoURL || "", preferredPhone: data.preferredPhone || "", role: data.role, authMethod: data.authMethod });
         setRole(data.role);
         setAuthNotice(""); setAuthNoticeKind("ok");
       } catch (error) {
         setProfile({ email: current.email || "", displayName: current.displayName || "", role: "customer" });
         setRole("customer");
-        setAuthNotice(describeFirestoreError(error, "Your signed-in profile and role"));
+        setAuthNotice(describeAuthError(error, "Your signed-in profile and role could not be confirmed."));
         setAuthNoticeKind("error");
       }
       setScreen("store");
     });
     return unsubscribe;
   }, []);
+
+  useEffect(() => {
+    if (tab === "admin" && role !== "admin" && role !== "super_admin") setTab("products");
+  }, [tab, role]);
 
   useEffect(() => {
     if (!db) return;
@@ -328,7 +338,7 @@ export default function HomePage() {
   const cartProducts = cart.map(item => ({ cart: item, product: productForKey(item.key) })).filter((item): item is { cart: CartItem; product: ProductView } => Boolean(item.product));
   const cartTotal = cartProducts.reduce((sum, item) => sum + (item.product.amountCents ?? 0) * item.cart.quantity, 0);
   const hasUnpriced = cartProducts.some(item => item.product.amountCents === null);
-  const openVisit = (products: ProductView[]) => { setReservationTarget(products); setReservationOpen(true); setDetail(null); };
+  const openVisit = (products: ProductView[]) => { setReservationTarget(products); setReservationNotice(""); setReservationNoticeKind("ok"); setReservationSent(false); setReservationOpen(true); setDetail(null); };
 
   const filteredProducts = useMemo(() => {
     const needle = normalize(search);
@@ -461,14 +471,33 @@ export default function HomePage() {
     event.preventDefault(); const form = new FormData(event.currentTarget);
     const contactName = String(form.get("contactName") || "").trim(); const contactPhone = String(form.get("contactPhone") || "").trim(); const visitDate = String(form.get("visitDate") || ""); const visitTime = String(form.get("visitTime") || "");
     if (!contactName || !contactPhone || !visitDate || !visitTime) { tell("Please complete your name, phone number, date and preferred visit time."); return; }
-    const entry = { uid: user?.uid || "local-guest", items: reservationTarget.map(product => ({ name: product.name, quantity: cart.find(line => line.key === product.key)?.quantity || 1, priceLabel: product.priceConflict ? "Price varies by captured listing; confirm at shop" : product.priceLabels[0] || "To be confirmed" })), contactName, contactPhone, preferredVisitAt: `${visitDate} ${visitTime}`, notes: String(form.get("notes") || ""), status: "visit_requested", createdAt: new Date().toISOString() };
+    setReservationBusy(true); setReservationNotice("");
     try {
-      if (db && user && !user.isAnonymous) await addDoc(collection(db,"reservations"), { ...entry, uid: user.uid, createdAt: serverTimestamp() });
-      else if (db && user?.isAnonymous) await addDoc(collection(db,"reservations"), { ...entry, uid: user.uid, createdAt: serverTimestamp() });
-      else { const existing = JSON.parse(localStorage.getItem("jqr-local-visits") || "[]"); localStorage.setItem("jqr-local-visits", JSON.stringify([...existing, entry])); }
-      setReservationOpen(false); setCart(items => items.filter(line => !reservationTarget.some(product => product.key === line.key)));
-      tell(db && user ? "Visit request saved. Contact the shop to confirm details." : "Visit request kept on this device only; Firebase is not connected, so it was not sent to the shop.");
-    } catch (error) { tell(error instanceof Error ? error.message : "Could not save the visit request."); }
+      const items = reservationTarget.map(product => ({
+        name: product.name,
+        quantity: cart.find(line => line.key === product.key)?.quantity || 1,
+        priceLabel: product.priceConflict ? "Different captured prices; see captured price labels" : product.priceLabels[0] || "To be confirmed",
+        priceLabels: product.priceLabels,
+      }));
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (user) {
+        try { headers.Authorization = `Bearer ${await user.getIdToken()}`; }
+        catch { /* The request can still be sent as a guest if Firebase session refresh fails. */ }
+      }
+      const response = await fetch("/api/reservations", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ contactName, contactPhone, visitDate, visitTime, notes: String(form.get("notes") || ""), items }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error([data.error, data.warning].filter(value => typeof value === "string" && value).join(" ") || "The visit request could not be sent. Check your connection and try again.");
+      setReservationNotice([data.message || "Your visit request was sent to JQR Trading.", data.warning].filter(value => typeof value === "string" && value).join(" "));
+      setReservationNoticeKind("ok"); setReservationSent(true);
+      setCart(lines => lines.filter(line => !reservationTarget.some(product => product.key === line.key)));
+    } catch (error) {
+      setReservationNotice(error instanceof Error ? error.message : "The visit request could not be sent. Please check your connection and try again.");
+      setReservationNoticeKind("error");
+    } finally { setReservationBusy(false); }
   };
 
   const saveAllowlist = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -579,7 +608,7 @@ export default function HomePage() {
     {toast&&<div className="toast" role="status"><CheckCircle2 size={17}/>{toast}{toast.includes("Added to Cart")&&<button className="toast-link" onClick={()=>setTab("cart")}>Go to Cart <ArrowRight size={13}/></button>}</div>}
 
     <AnimatePresence>{detail&&<ProductDetail product={detail} onClose={()=>setDetail(null)} onAdd={()=>addToCart(detail)} onVisit={()=>openVisit([detail])}/>}</AnimatePresence>
-    {reservationOpen&&<ReservationModal products={reservationTarget} onClose={()=>setReservationOpen(false)} onSubmit={submitReservation} address={branch.address}/>}
+    {reservationOpen&&<ReservationModal products={reservationTarget} onClose={()=>setReservationOpen(false)} onSubmit={submitReservation} address={branch.address} busy={reservationBusy} notice={reservationNotice} noticeKind={reservationNoticeKind} sent={reservationSent}/>}
     {profileOpen&&<div className="modal-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)setProfileOpen(false);}}><section className="modal-card profile-modal"><button className="close-btn" onClick={()=>setProfileOpen(false)} aria-label="Close"><X size={18}/></button><div className="section-kicker">Account customization</div><h2>Your account</h2><p>Edit your display name, photo and preferred contact number. Brand colours and layout are fixed.</p>{user&&!user.isAnonymous?<form onSubmit={saveProfile}><div className="profile-avatar-row"><div className="avatar-large">{profile?.photoURL?<img src={profile.photoURL} alt=""/>:<UserRound size={24}/>}</div><label className="button outline compact upload-button">Change photo<input type="file" accept="image/*" onChange={e=>uploadAvatar(e.target.files?.[0])}/></label></div><div className="field"><label>Email</label><input value={user.email||""} readOnly/></div><div className="field"><label>Display name</label><input name="displayName" defaultValue={profile?.displayName||user.displayName||""} placeholder="To be confirmed"/></div><div className="field"><label>Preferred contact phone</label><input name="preferredPhone" defaultValue={profile?.preferredPhone||""} placeholder="Optional"/></div><div className="locked-theme"><Sparkles size={15}/> JQR brand theme is locked and managed in code.</div><button className="button primary full">Save account</button></form>:<div className="notice teal-note">You’re browsing as a guest. Your cart is saved on this device only.</div>}<div className="profile-actions">{user?<button className="button outline full" onClick={leaveAccount}><LogOut size={15}/> Sign out</button>:<button className="button outline full" onClick={()=>{setProfileOpen(false);setScreen("auth");}}>Sign in or create account</button>}</div></section></div>}
 
     {productForm&&<div className="modal-overlay"><form className="modal-card" onSubmit={e=>{e.preventDefault();void saveProduct();}}><button type="button" className="close-btn" onClick={()=>setProductForm(null)} aria-label="Close"><X size={18}/></button><div className="section-kicker">Catalogue item</div><h2>Edit product</h2><p>{productForm.name}. A changed price applies to all grouped source listings.</p><div className="field"><label>Product name</label><input value={productForm.name} onChange={e=>setProductForm({...productForm,name:e.target.value})}/></div><div className="form-grid"><div className="field"><label>Category</label><select value={productForm.category} onChange={e=>setProductForm({...productForm,category:e.target.value as MainCategory})}>{MAIN_CATEGORIES.map(item=><option key={item}>{item}</option>)}</select></div><div className="field"><label>Sub-category</label><input value={productForm.subcategory} onChange={e=>setProductForm({...productForm,subcategory:e.target.value})}/></div></div><div className="field"><label>Description</label><textarea value={productForm.description} onChange={e=>setProductForm({...productForm,description:e.target.value})}/></div><div className="field"><label>Availability</label><select value={productForm.stock} onChange={e=>setProductForm({...productForm,stock:e.target.value})}><option>To be confirmed</option><option>In Stock</option><option>Low Stock</option><option>Out of Stock</option></select></div><div className="field"><label>Confirmed price in rand (leave blank to preserve captured price)</label><input type="number" min="0" step="0.01" value={productForm.priceInput} onChange={e=>setProductForm({...productForm,priceInput:e.target.value})}/></div><div className="notice">If price records disagree, a confirmed price entered here will replace the grouped listing prices.</div><div className="modal-actions"><button type="button" className="button outline" onClick={()=>setProductForm(null)}>Cancel</button><button className="button primary">Save changes</button></div></form></div>}
@@ -598,10 +627,10 @@ function ProductDetail({product,onClose,onAdd,onVisit}:{product:ProductView;onCl
   return <motion.div className="detail-overlay" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={e=>{if(e.target===e.currentTarget)onClose();}}><motion.section className="detail-panel" initial={{y:20,scale:.98}} animate={{y:0,scale:1}} exit={{y:20,scale:.98}}><button className="close-btn" onClick={onClose} aria-label="Close product"><X size={18}/></button><div className="detail-photo"><div className="detail-gallery" aria-label={`${product.name} image gallery`}>{product.galleryImages.map((image,index)=><img key={`${image}-${index}`} src={image} alt={`${product.name}, catalogue image ${index+1}`} loading="lazy"/>)}</div></div><div className="detail-info"><div className="eyebrow">{product.subcategory}</div><h2>{product.name}</h2><div className="detail-price">{product.priceConflict?"Price to be confirmed":product.priceLabels[0]||"Price to be confirmed"}</div>{product.priceConflict&&<div className="notice">Captured listings show different prices: {product.priceLabels.join(" · ")}. The store should confirm the current amount.</div>}<div className="detail-meta"><span className="tag">{product.categories.join(" · ")}</span><span className="tag">{product.stock}</span></div><p className="detail-copy">{product.description||"Details to be confirmed by store admin."}</p>{product.issue&&<div className="notice">Catalogue note: {product.issue}</div>}<div className="detail-copy">Swipe the image area to view other available catalogue photos.</div><div className="detail-actions"><button className="button outline" onClick={onAdd}><ShoppingCart size={15}/> Add to Cart</button><button className="button primary" onClick={onVisit}><Store size={15}/> Order Now · Visit Shop</button></div><p className="visit-policy">{visitOnlyNotice}</p></div></motion.section></motion.div>;
 }
 
-function ReservationModal({products,onClose,onSubmit,address}:{products:ProductView[];onClose:()=>void;onSubmit:(event:React.FormEvent<HTMLFormElement>)=>void;address:string}) {
+function ReservationModal({products,onClose,onSubmit,address,busy,notice,noticeKind,sent}:{products:ProductView[];onClose:()=>void;onSubmit:(event:React.FormEvent<HTMLFormElement>)=>void;address:string;busy:boolean;notice:string;noticeKind:"ok"|"error";sent:boolean}) {
   const [date,setDate]=useState("");
   const today=new Date().toISOString().slice(0,10);
-  return <div className="modal-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)onClose();}}><form className="modal-card reservation-modal" onSubmit={onSubmit}><button type="button" className="close-btn" onClick={onClose} aria-label="Close"><X size={18}/></button><div className="section-kicker">In-store only</div><h2>Plan a shop visit</h2><p>Share your preferred visit time and contact details. This is a request to prepare for a visit, not a delivery order or online payment.</p>{products.map(product=><div className="reservation-summary" key={product.key}><img src={product.image} alt=""/><div><strong>{product.name}</strong><span>{product.priceConflict?"Price to confirm":product.priceLabels[0]||"Price to be confirmed"}</span></div></div>)}<div className="visit-address"><MapPin size={15}/>{address}</div><div className="form-grid"><div className="field"><label>Your name</label><input name="contactName" required autoComplete="name" placeholder="Name"/></div><div className="field"><label>Contact phone</label><input name="contactPhone" required type="tel" autoComplete="tel" placeholder="Phone number"/></div><div className="field"><label>Preferred visit date</label><input name="visitDate" type="date" min={today} value={date} onChange={e=>setDate(e.target.value)} required/></div><div className="field"><label>Preferred visit time</label><input name="visitTime" type="time" required/></div></div><div className="field"><label>Note (optional)</label><textarea name="notes" placeholder="Optional note for the shop"/></div><div className="notice teal-note">{reservationPolicy}</div><button className="button primary full"><CheckCircle2 size={15}/> Send visit request</button></form></div>;
+  return <div className="modal-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)onClose();}}><form className="modal-card reservation-modal" onSubmit={onSubmit}><button type="button" className="close-btn" onClick={onClose} aria-label="Close"><X size={18}/></button><div className="section-kicker">In-store only</div><h2>Plan a shop visit</h2><p>Share your preferred visit time and contact details. This is a request to prepare for a visit, not a delivery order or online payment.</p>{products.map(product=><div className="reservation-summary" key={product.key}><img src={product.image} alt=""/><div><strong>{product.name}</strong><span>{product.priceConflict?"Price to confirm":product.priceLabels[0]||"Price to be confirmed"}</span></div></div>)}<div className="visit-address"><MapPin size={15}/>{address}</div><div className="form-grid"><div className="field"><label>Your name</label><input name="contactName" required autoComplete="name" placeholder="Name"/></div><div className="field"><label>Contact phone</label><input name="contactPhone" required type="tel" autoComplete="tel" placeholder="Phone number"/></div><div className="field"><label>Preferred visit date</label><input name="visitDate" type="date" min={today} value={date} onChange={e=>setDate(e.target.value)} required/></div><div className="field"><label>Preferred visit time</label><input name="visitTime" type="time" required/></div></div><div className="field"><label>Note (optional)</label><textarea name="notes" placeholder="Optional note for the shop"/></div><div className="notice teal-note">{reservationPolicy}</div>{notice&&<div className={noticeKind==="error"?"notice":"notice teal-note"} role={noticeKind==="error"?"alert":"status"}>{notice}</div>}<button type="submit" className="button primary full" disabled={busy||sent}><CheckCircle2 size={15}/>{busy?"Sending request…":sent?"Request sent":"Send visit request"}</button></form></div>;
 }
 
 function GoogleMark(){return <span className="google-mark" aria-hidden="true">G</span>}
