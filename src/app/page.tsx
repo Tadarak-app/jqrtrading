@@ -24,7 +24,7 @@ type AppTab = "products" | "cart" | "branch" | "owner" | "admin";
 type Listing = CatalogueListing & { stock?: string; photoURL?: string };
 type ProductView = {
   key: string; name: string; category: MainCategory; categories: MainCategory[]; subcategory: string;
-  listings: Listing[]; image: string; galleryImages: string[]; priceLabels: string[]; amountCents: number | null; priceInput: string; priceConflict: boolean;
+  listings: Listing[]; image: string; photoURL: string; galleryImages: string[]; priceLabels: string[]; amountCents: number | null; priceInput: string; priceConflict: boolean;
   description: string; stock: string; sourceIds: string[]; issue: string;
 };
 type CartItem = { key: string; quantity: number };
@@ -45,6 +45,14 @@ const mainCategoryFilters = ["All Products", ...MAIN_CATEGORIES] as const;
 const mapLink = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${initialBranch.name}, ${initialBranch.address}`)}`;
 const formatZar = (cents: number) => new Intl.NumberFormat("en-ZA", { style: "currency", currency: "ZAR", maximumFractionDigits: 0 }).format(cents / 100).replace(/\u00a0/g, " ");
 const normalize = (text: string) => text.trim().toLowerCase();
+const normalizeProductImageUrl = (value: string): string | null => {
+  const candidate = value.trim();
+  if (!candidate) return "";
+  try {
+    const url = new URL(candidate);
+    return (url.protocol === "https:" || url.protocol === "http:") && url.hostname && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+};
 const INTRO_SEEN_KEY = "jqr-intro-seen-v1";
 const GUEST_SELECTED_KEY = "jqr-guest-selected-v1";
 const isUserRole = (value: unknown): value is UserRole => value === "super_admin" || value === "admin" || value === "customer" || value === "guest";
@@ -104,6 +112,7 @@ function groupListings(records: Listing[]): ProductView[] {
       key, name: listings[0].name, category: listings[0].category, categories,
       subcategory: listings[0].subcategory, listings,
       image: listings.find(item => item.photoURL)?.photoURL || listings[0].image,
+      photoURL: listings.find(item => item.photoURL)?.photoURL || "",
       galleryImages, priceLabels, amountCents: priceConflict ? null : (cents[0] ?? null),
       priceInput: priceConflict || cents[0] == null ? "" : (cents[0] / 100).toFixed(2),
       priceConflict,
@@ -144,6 +153,7 @@ export default function HomePage() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [productForm, setProductForm] = useState<ProductView | null>(null);
   const [newProductOpen, setNewProductOpen] = useState(false);
+  const [newProductPhotoURL, setNewProductPhotoURL] = useState("");
   const [adminUsers, setAdminUsers] = useState<UserProfile[]>([]);
   const [signInLogs, setSignInLogs] = useState<SignInLog[]>([]);
   const [allowlist, setAllowlist] = useState<Array<{ id: string; email: string }>>([]);
@@ -156,6 +166,8 @@ export default function HomePage() {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const authFlowRef = useRef(false);
   const sourceViews = useMemo(() => groupListings(catalogueListings), [catalogueListings]);
+  const productFormPhotoPreview = productForm ? (normalizeProductImageUrl(productForm.photoURL) === "" ? productForm.image : normalizeProductImageUrl(productForm.photoURL) || "") : "";
+  const newProductPhotoPreview = normalizeProductImageUrl(newProductPhotoURL) || "";
 
   const tell = useCallback((text: string) => {
     setToast(text);
@@ -392,9 +404,11 @@ export default function HomePage() {
     const priceText = productForm.priceInput.trim();
     const amount = priceText ? Number(priceText) : null;
     if (amount !== null && (!Number.isFinite(amount) || amount < 0)) { tell("Enter a valid, non-negative price in rand."); return; }
+    const photoURL = normalizeProductImageUrl(productForm.photoURL);
+    if (photoURL === null) { tell("Enter a complete public image URL beginning with http:// or https://."); return; }
     setBusy(true);
     try {
-      const patch: Record<string, unknown> = { name: productForm.name, category: productForm.category, subcategory: productForm.subcategory, description: productForm.description, stock: productForm.stock, updatedAt: serverTimestamp() };
+      const patch: Record<string, unknown> = { name: productForm.name, category: productForm.category, subcategory: productForm.subcategory, description: productForm.description, stock: productForm.stock, photoURL, updatedAt: serverTimestamp() };
       if (amount !== null) {
         const cents = Math.round(amount * 100);
         patch.amountCents = cents; patch.priceLabel = formatZar(cents);
@@ -422,11 +436,15 @@ export default function HomePage() {
     const name = String(form.get("name") || "").trim(); const price = Number(form.get("price"));
     const categoryValue = String(form.get("category") || "Home") as MainCategory;
     const subcat = String(form.get("subcategory") || "Store listing").trim();
+    const photoURL = normalizeProductImageUrl(String(form.get("photoURL") || ""));
     if (!name || !Number.isFinite(price) || price < 0) { tell("Add a product name and a confirmed price."); return; }
+    if (photoURL === null) { tell("Enter a complete public image URL beginning with http:// or https://."); return; }
     const id = `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,48)}-${Date.now().toString(36)}`;
     try {
-      await setDoc(doc(db, "products", id), { id, name, category: categoryValue, subcategory: subcat, priceLabel: formatZar(Math.round(price*100)), amountCents: Math.round(price*100), description: String(form.get("description") || "Details to be confirmed by store admin."), stock: "To be confirmed", groupKey: id, source: "Added by store admin", image: "/icon.svg", seedOrder: 1000, updatedAt: serverTimestamp() });
-      setNewProductOpen(false); tell("Product added to the catalogue.");
+      const productData: Record<string, unknown> = { id, name, category: categoryValue, subcategory: subcat, priceLabel: formatZar(Math.round(price*100)), amountCents: Math.round(price*100), description: String(form.get("description") || "Details to be confirmed by store admin."), stock: "To be confirmed", groupKey: id, source: "Added by store admin", image: "/icon.svg", seedOrder: 1000, updatedAt: serverTimestamp() };
+      if (photoURL) productData.photoURL = photoURL;
+      await setDoc(doc(db, "products", id), productData);
+      setNewProductOpen(false); setNewProductPhotoURL(""); tell("Product added to the catalogue.");
     } catch (error) { tell(error instanceof Error ? error.message : "Could not add product."); }
   };
 
@@ -611,8 +629,8 @@ export default function HomePage() {
     {reservationOpen&&<ReservationModal products={reservationTarget} onClose={()=>setReservationOpen(false)} onSubmit={submitReservation} address={branch.address} busy={reservationBusy} notice={reservationNotice} noticeKind={reservationNoticeKind} sent={reservationSent}/>}
     {profileOpen&&<div className="modal-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)setProfileOpen(false);}}><section className="modal-card profile-modal"><button className="close-btn" onClick={()=>setProfileOpen(false)} aria-label="Close"><X size={18}/></button><div className="section-kicker">Account customization</div><h2>Your account</h2><p>Edit your display name, photo and preferred contact number. Brand colours and layout are fixed.</p>{user&&!user.isAnonymous?<form onSubmit={saveProfile}><div className="profile-avatar-row"><div className="avatar-large">{profile?.photoURL?<img src={profile.photoURL} alt=""/>:<UserRound size={24}/>}</div><label className="button outline compact upload-button">Change photo<input type="file" accept="image/*" onChange={e=>uploadAvatar(e.target.files?.[0])}/></label></div><div className="field"><label>Email</label><input value={user.email||""} readOnly/></div><div className="field"><label>Display name</label><input name="displayName" defaultValue={profile?.displayName||user.displayName||""} placeholder="To be confirmed"/></div><div className="field"><label>Preferred contact phone</label><input name="preferredPhone" defaultValue={profile?.preferredPhone||""} placeholder="Optional"/></div><div className="locked-theme"><Sparkles size={15}/> JQR brand theme is locked and managed in code.</div><button className="button primary full">Save account</button></form>:<div className="notice teal-note">You’re browsing as a guest. Your cart is saved on this device only.</div>}<div className="profile-actions">{user?<button className="button outline full" onClick={leaveAccount}><LogOut size={15}/> Sign out</button>:<button className="button outline full" onClick={()=>{setProfileOpen(false);setScreen("auth");}}>Sign in or create account</button>}</div></section></div>}
 
-    {productForm&&<div className="modal-overlay"><form className="modal-card" onSubmit={e=>{e.preventDefault();void saveProduct();}}><button type="button" className="close-btn" onClick={()=>setProductForm(null)} aria-label="Close"><X size={18}/></button><div className="section-kicker">Catalogue item</div><h2>Edit product</h2><p>{productForm.name}. A changed price applies to all grouped source listings.</p><div className="field"><label>Product name</label><input value={productForm.name} onChange={e=>setProductForm({...productForm,name:e.target.value})}/></div><div className="form-grid"><div className="field"><label>Category</label><select value={productForm.category} onChange={e=>setProductForm({...productForm,category:e.target.value as MainCategory})}>{MAIN_CATEGORIES.map(item=><option key={item}>{item}</option>)}</select></div><div className="field"><label>Sub-category</label><input value={productForm.subcategory} onChange={e=>setProductForm({...productForm,subcategory:e.target.value})}/></div></div><div className="field"><label>Description</label><textarea value={productForm.description} onChange={e=>setProductForm({...productForm,description:e.target.value})}/></div><div className="field"><label>Availability</label><select value={productForm.stock} onChange={e=>setProductForm({...productForm,stock:e.target.value})}><option>To be confirmed</option><option>In Stock</option><option>Low Stock</option><option>Out of Stock</option></select></div><div className="field"><label>Confirmed price in rand (leave blank to preserve captured price)</label><input type="number" min="0" step="0.01" value={productForm.priceInput} onChange={e=>setProductForm({...productForm,priceInput:e.target.value})}/></div><div className="notice">If price records disagree, a confirmed price entered here will replace the grouped listing prices.</div><div className="modal-actions"><button type="button" className="button outline" onClick={()=>setProductForm(null)}>Cancel</button><button className="button primary">Save changes</button></div></form></div>}
-    {newProductOpen&&<div className="modal-overlay"><form className="modal-card" onSubmit={saveNewProduct}><button type="button" className="close-btn" onClick={()=>setNewProductOpen(false)} aria-label="Close"><X size={18}/></button><div className="section-kicker">Add to catalogue</div><h2>New product</h2><div className="field"><label>Product name</label><input name="name" required/></div><div className="field"><label>Confirmed price (ZAR)</label><input name="price" type="number" min="0" step="1" required/></div><div className="field"><label>Category</label><select name="category">{MAIN_CATEGORIES.map(item=><option key={item}>{item}</option>)}</select></div><div className="field"><label>Sub-category</label><input name="subcategory" placeholder="To be confirmed"/></div><div className="field"><label>Description</label><textarea name="description" defaultValue="Details to be confirmed by store admin."/></div><button className="button primary full">Add product</button></form></div>}
+    {productForm&&<div className="modal-overlay"><form className="modal-card" onSubmit={e=>{e.preventDefault();void saveProduct();}}><button type="button" className="close-btn" onClick={()=>setProductForm(null)} aria-label="Close"><X size={18}/></button><div className="section-kicker">Catalogue item</div><h2>Edit product</h2><p>{productForm.name}. A changed price applies to all grouped source listings.</p><div className="field"><label>Product name</label><input value={productForm.name} onChange={e=>setProductForm({...productForm,name:e.target.value})}/></div><div className="form-grid"><div className="field"><label>Category</label><select value={productForm.category} onChange={e=>setProductForm({...productForm,category:e.target.value as MainCategory})}>{MAIN_CATEGORIES.map(item=><option key={item}>{item}</option>)}</select></div><div className="field"><label>Sub-category</label><input value={productForm.subcategory} onChange={e=>setProductForm({...productForm,subcategory:e.target.value})}/></div></div><div className="field"><label>Image URL (optional)</label><input type="url" inputMode="url" maxLength={2048} placeholder="https://example.com/product.jpg" value={productForm.photoURL} onChange={e=>setProductForm({...productForm,photoURL:e.target.value})}/><small className="small-muted">Use a public direct image link. Leave blank to use the existing catalogue image.</small></div>{productFormPhotoPreview&&<div style={{display:"flex",alignItems:"center",gap:12,marginBottom:16}}><img src={productFormPhotoPreview} alt={`${productForm.name} preview`} style={{width:112,height:88,objectFit:"contain",borderRadius:12,border:"1px solid #e5e7eb",background:"#fff"}}/><span className="tiny-help">Image preview</span></div>}<div className="field"><label>Description</label><textarea value={productForm.description} onChange={e=>setProductForm({...productForm,description:e.target.value})}/></div><div className="field"><label>Availability</label><select value={productForm.stock} onChange={e=>setProductForm({...productForm,stock:e.target.value})}><option>To be confirmed</option><option>In Stock</option><option>Low Stock</option><option>Out of Stock</option></select></div><div className="field"><label>Confirmed price in rand (leave blank to preserve captured price)</label><input type="number" min="0" step="0.01" value={productForm.priceInput} onChange={e=>setProductForm({...productForm,priceInput:e.target.value})}/></div><div className="notice">If price records disagree, a confirmed price entered here will replace the grouped listing prices.</div><div className="modal-actions"><button type="button" className="button outline" onClick={()=>setProductForm(null)}>Cancel</button><button className="button primary">Save changes</button></div></form></div>}
+    {newProductOpen&&<div className="modal-overlay"><form className="modal-card" onSubmit={saveNewProduct}><button type="button" className="close-btn" onClick={()=>{setNewProductOpen(false);setNewProductPhotoURL("");}} aria-label="Close"><X size={18}/></button><div className="section-kicker">Add to catalogue</div><h2>New product</h2><div className="field"><label>Product name</label><input name="name" required/></div><div className="field"><label>Confirmed price (ZAR)</label><input name="price" type="number" min="0" step="1" required/></div><div className="field"><label>Category</label><select name="category">{MAIN_CATEGORIES.map(item=><option key={item}>{item}</option>)}</select></div><div className="field"><label>Sub-category</label><input name="subcategory" placeholder="To be confirmed"/></div><div className="field"><label>Image URL (optional)</label><input name="photoURL" type="url" inputMode="url" maxLength={2048} placeholder="https://example.com/product.jpg" value={newProductPhotoURL} onChange={e=>setNewProductPhotoURL(e.target.value)}/><small className="small-muted">Use a public direct image link. Firebase Storage uploads are not enabled on the current plan.</small></div>{newProductPhotoPreview&&<div style={{display:"flex",alignItems:"center",gap:12,marginBottom:16}}><img src={newProductPhotoPreview} alt="New product preview" style={{width:112,height:88,objectFit:"contain",borderRadius:12,border:"1px solid #e5e7eb",background:"#fff"}}/><span className="tiny-help">Image preview</span></div>}<div className="field"><label>Description</label><textarea name="description" defaultValue="Details to be confirmed by store admin."/></div><button className="button primary full">Add product</button></form></div>}
   </div>;
 }
 
