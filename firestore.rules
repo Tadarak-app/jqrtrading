@@ -32,7 +32,7 @@ service cloud.firestore {
       allow create, update, delete: if isSuperAdmin() && emailId.lower() != 'czarzohaib@gmail.com' && emailId.lower() != 'info@jqrtrading.co.za';
     }
     match /signInLogs/{logId} {
-      allow read: if isStaff();
+      allow read: if isSuperAdmin();
       allow write: if false; // server Admin SDK writes authoritative audit events
     }
     match /reservations/{reservationId} {
